@@ -21,8 +21,7 @@ jar {
 dependencies {
     implementation project(":discorddeputy-api-client")
 
-    implementation "com.discord4j:discord4j-core:$discord4jVersion"
-    implementation "org.jetbrains.kotlinx:kotlinx-coroutines-reactor:1.11.0"
+    implementation("net.dv8tion:JDA:$jdaVersion")
 
     implementation 'org.slf4j:slf4j-api'
     implementation 'ch.qos.logback:logback-core'

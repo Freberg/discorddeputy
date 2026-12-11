@@ -1,153 +1,138 @@
 import com.freberg.discorddeputy.api.ApiClient
 import com.freberg.discorddeputy.api.DiscordNotification
-import discord4j.common.JacksonResources
-import discord4j.core.DiscordClientBuilder
-import discord4j.core.event.domain.interaction.ChatInputInteractionEvent
-import discord4j.core.event.domain.lifecycle.ReadyEvent
-import discord4j.core.`object`.entity.Message
-import discord4j.core.spec.EmbedCreateSpec
-import discord4j.core.spec.InteractionFollowupCreateSpec
-import discord4j.discordjson.json.ApplicationCommandRequest
-import discord4j.rest.RestClient
-import discord4j.rest.util.Color
-import kotlinx.coroutines.reactor.awaitSingle
-import kotlinx.coroutines.reactor.mono
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import net.dv8tion.jda.api.EmbedBuilder
+import net.dv8tion.jda.api.JDA
+import net.dv8tion.jda.api.JDABuilder
+import net.dv8tion.jda.api.entities.MessageEmbed
+import net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent
+import net.dv8tion.jda.api.events.session.ReadyEvent
+import net.dv8tion.jda.api.hooks.ListenerAdapter
+import net.dv8tion.jda.api.interactions.commands.OptionType
+import net.dv8tion.jda.api.interactions.commands.build.CommandData
+import net.dv8tion.jda.api.interactions.commands.build.Commands
+import net.dv8tion.jda.api.interactions.commands.build.OptionData
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
-import reactor.core.publisher.Mono
+import java.awt.Color
 import java.time.Instant
 
-val LOGGER: Logger = LoggerFactory.getLogger(object {}.javaClass)
-val API_CLIENT: ApiClient = ApiClient(System.getenv("API_URL"))
+val LOGGER: Logger = LoggerFactory.getLogger("DiscordDeputy")
+private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+private lateinit var apiClient: ApiClient
 
 fun main() {
-    val client = DiscordClientBuilder.create(System.getenv("DISCORD_TOKEN"))
+    val token = System.getenv("DISCORD_TOKEN") ?: error("DISCORD_TOKEN environment variable is required")
+    val apiUrl = System.getenv("API_URL") ?: error("API_URL environment variable is required")
+    apiClient = ApiClient(apiUrl)
+
+    val jda = JDABuilder.createLight(token, emptyList())
+        .addEventListeners(BotEventListener())
         .build()
-        .login()
-        .blockOptional()
-        .orElseThrow()
-    val applicationId = client.restClient.applicationId.block()!!
+        .awaitReady()
 
-    val commands = createCommands(listOf("news.json", "offers.json"))
+    val commands = createCommands()
     LOGGER.info("Registering {} commands...", commands.size)
-    registerCommands(applicationId, commands, client.restClient)
-
-    client.on(ReadyEvent::class.java).subscribe { LOGGER.info("Logged in as {}", it.self.username) }
-
-    client.on(ChatInputInteractionEvent::class.java) { 
-          it.deferReply()
-            .withEphemeral(true)
-            .then(handle(it))
-        }
-        .then(client.onDisconnect())
-        .block()
+    registerCommands(jda, commands)
 }
 
-fun registerCommands(applicationId: Long, commands: List<ApplicationCommandRequest>, client: RestClient) {
-    client.applicationService.bulkOverwriteGlobalApplicationCommand(applicationId, commands)
-        .doOnNext { LOGGER.info("Successfully registered command \"{}\"", it.name()) }
-        .doOnError { LOGGER.error("Failed to register global commands", it) }
-        .subscribe()
+fun registerCommands(jda: JDA, commands: List<CommandData>) {
+    jda.updateCommands()
+        .addCommands(commands)
+        .queue(
+            { registered -> registered.forEach { LOGGER.info("Registered command \"{}\"", it.name) } },
+            { error -> LOGGER.error("Failed to register global commands", error) }
+        )
 }
 
-fun createCommands(commandFiles: List<String>): List<ApplicationCommandRequest> {
-    val d4jMapper = JacksonResources.create()
+fun createCommands(): List<CommandData> = listOf(
+    Commands.slash("offers", "lists offers").addOptions(
+        OptionData(OptionType.STRING, "type", "current or upcoming offers", false)
+            .addChoice("current", "current")
+            .addChoice("upcoming", "upcoming")
+    ),
+    Commands.slash("news", "lists news")
+)
 
-    return commandFiles.map { object {}.javaClass.getResource("commands/$it") }
-        .map { it!!.readText() }
-        .map { d4jMapper.objectMapper.readValue(it, ApplicationCommandRequest::class.java) }
-        .toList()
+class BotEventListener : ListenerAdapter() {
+    override fun onReady(event: ReadyEvent) {
+        LOGGER.info("Logged in as {}", event.jda.selfUser.name)
+    }
+
+    override fun onSlashCommandInteraction(event: SlashCommandInteractionEvent) {
+        event.deferReply(true).queue(
+            { serviceScope.launch { handle(event) } },
+            { error -> LOGGER.error("Failed to defer reply for command \"{}\"", event.name, error) }
+        )
+    }
 }
 
-fun handle(event: ChatInputInteractionEvent): Mono<Message> {
-    return when (event.commandName) {
+suspend fun handle(event: SlashCommandInteractionEvent) {
+    when (event.name) {
         "offers" -> {
-            val offerType = event.getOption("type")
-                .flatMap { it.value }
-                .map { it.asString() }
-                .orElse("current")
-
-            if (offerType == "upcoming")
-                responseUsingApi(event) { API_CLIENT.upcomingOffers() } else
-                responseUsingApi(event) { API_CLIENT.currentOffers() }
+            val isUpcoming = event.getOption("type")?.asString == "upcoming"
+            responseUsingApi(event) {
+                if (isUpcoming) apiClient.upcomingOffers() else apiClient.currentOffers()
+            }
         }
 
-        "news" -> responseUsingApi(event) { API_CLIENT.latestNews() }
+        "news" -> responseUsingApi(event) { apiClient.latestNews() }
         else -> {
-            LOGGER.error("Unknown command \"{}\"", event.commandName)
-            return Mono.empty()
+            LOGGER.warn("Unknown command \"{}\"", event.name)
+            event.hook.sendMessage("Unknown command.").queue()
         }
     }
 }
 
-fun responseUsingApi(
-    event: ChatInputInteractionEvent,
-    apiCall: suspend () -> List<DiscordNotification>
-): Mono<Message> {
-    return mono {
-        try {
-            val notifications = apiCall()
-            val followupSpec = toInteractionFollowupCreateSpec(notifications)
-            event.createFollowup(followupSpec).awaitSingle()
-        } catch (e: Exception) {
-            LOGGER.error("API call failed", e)
-            event.createFollowup(
-            InteractionFollowupCreateSpec.builder()
-                .content("An error occurred while fetching data.")
-                .build()
-            ).awaitSingle()
-        }
+suspend fun responseUsingApi(event: SlashCommandInteractionEvent, apiCall: suspend () -> List<DiscordNotification>) {
+    try {
+        sendNotificationsFollowup(event, apiCall())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        LOGGER.error("API call failed", e)
+        event.hook.sendMessage("An error occurred while fetching data.").queue()
     }
 }
 
-fun toInteractionFollowupCreateSpec(notifications: List<DiscordNotification>): InteractionFollowupCreateSpec {
-    val builder = InteractionFollowupCreateSpec.builder()
+fun sendNotificationsFollowup(event: SlashCommandInteractionEvent, notifications: List<DiscordNotification>) {
     when (notifications.size) {
-        0 -> {
-            builder.content("No results matching query")
-        }
+        0 -> event.hook.sendMessage("No results matching query")
+        1 -> event.hook.sendMessageEmbeds(toSingletonResponse(notifications.first()))
+        else -> event.hook.sendMessageEmbeds(toListResponse(notifications))
+    }.queue()
+}
 
-        1 -> {
-            builder.addEmbed(toSingletonResponse(notifications[0]))
-        }
+fun toSingletonResponse(notification: DiscordNotification): MessageEmbed {
+    val builder = EmbedBuilder()
+        .setTitle(notification.title)
+        .setTimestamp(Instant.now())
+        .setColor(Color.BLACK)
 
-        else -> {
-            builder.addEmbed(toListResponse(notifications))
-        }
+    val header = notification.descriptionHeader
+    if (header != null) {
+        builder.addField(header, notification.description, false)
+    } else {
+        builder.setDescription(notification.description)
     }
+
+    notification.url?.takeIf { it.isNotBlank() }?.let(builder::setUrl)
+    notification.imageUrl?.takeIf { it.isNotBlank() }?.let(builder::setImage)
     return builder.build()
 }
 
-fun toSingletonResponse(notification: DiscordNotification): EmbedCreateSpec {
-    val builder = EmbedCreateSpec.builder()
-        .title(notification.title)
-        .timestamp(Instant.now())
-        .color(Color.BLACK)
-
-    notification.descriptionHeader?.let {
-        builder.addField(it, notification.description, false)
-    } ?: run {
-        builder.description(notification.description)
-    }
-    notification.url.let { builder.url(it) }
-    notification.imageUrl?.let { builder.image(it) }
-
-    return builder.build()
-}
-
-fun toListResponse(notifications: List<DiscordNotification>): EmbedCreateSpec {
-    val builder = EmbedCreateSpec.builder()
-        .title("${notifications.size} Matches!")
-        .timestamp(Instant.now())
-        .color(Color.BLACK)
-
-    notifications.forEach { notification ->
-        notification.descriptionHeader?.let {
-            builder.addField(it, notification.description, false)
-        } ?: run {
-            builder.addField(notification.title, notification.description, false)
+fun toListResponse(notifications: List<DiscordNotification>): MessageEmbed =
+    EmbedBuilder()
+        .setTitle("${notifications.size} Matches!")
+        .setTimestamp(Instant.now())
+        .setColor(Color.BLACK)
+        .apply {
+            notifications.forEach { n ->
+                addField(n.descriptionHeader ?: n.title, n.description, false)
+            }
         }
-    }
-    return builder.build()
-}
-
+        .build()
