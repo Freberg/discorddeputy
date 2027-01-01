@@ -10,10 +10,10 @@ jar {
 dependencies {
     implementation project(":discorddeputy-api-client")
 
-    implementation "com.discord4j:discord4j-core:$discord4jVersion"
+    implementation "net.dv8tion:JDA:$jdaVersion"
 
     implementation 'org.springframework.boot:spring-boot-starter-amqp'
-    implementation 'org.springframework.boot:spring-boot-starter-webflux'
+    implementation 'org.springframework.boot:spring-boot-starter-web'
     implementation 'org.springframework.cloud:spring-cloud-stream'
     implementation ('org.springframework.cloud:spring-cloud-stream-binder-rabbit') {
         exclude group: 'commons-logging', module: 'commons-logging'
@@ -25,7 +25,6 @@ dependencies {
     testImplementation('org.springframework.boot:spring-boot-starter-test') {
         exclude group: 'org.junit.vintage', module: 'junit-vintage-engine'
     }
-    testImplementation 'io.projectreactor:reactor-test'
     testImplementation 'org.springframework.amqp:spring-rabbit-test'
     testImplementation 'org.springframework.cloud:spring-cloud-stream-test-support'
 }
